@@ -453,12 +453,15 @@ async function handleCompleted(data: WebhookPayload["data"]) {
         data: { status: "completed" },
       }),
 
-      // Update User with current package and activation time
+      // Update User with current package, activation time, and points (100% of purchase)
       prisma.user.update({
         where: { id: session.userId },
         data: {
           currentPackage: session.tier as AffiliateTier,
           packageActivatedAt: new Date(),
+          totalPoints: {
+            increment: pkg.price, // 100% of purchase amount as points
+          },
         },
       }),
 
@@ -580,6 +583,103 @@ async function handleCompleted(data: WebhookPayload["data"]) {
               session.tier,
               revenueEvent.id,
             );
+      }
+
+      // Get the buyer's direct referrer
+      const buyer = await prisma.user.findUnique({
+        where: { id: session.userId },
+        select: { referredByUserId: true },
+      });
+
+      if (buyer?.referredByUserId && revenueEvent) {
+        let currentUserId: string | null = buyer.referredByUserId;
+        let layer = 1;
+        const visitedIds = new Set<string>([session.userId]); // Prevent circular refs
+
+        console.log(`[Commission] Starting chain walk for purchase: $${purchasePrice} (${session.tier})`);
+
+        while (currentUserId && layer <= MAX_DEPTH) {
+          if (visitedIds.has(currentUserId)) {
+            console.warn(`[Commission] Circular referral at user ${currentUserId}, stopping`);
+            break;
+          }
+          visitedIds.add(currentUserId);
+
+          // Fetch the ancestor's details
+          const ancestor = await prisma.user.findUnique({
+            where: { id: currentUserId },
+            select: {
+              id: true,
+              currentPackage: true,
+              referredByUserId: true,
+              affiliateStatus: { select: { isActive: true } },
+            },
+          });
+
+          if (!ancestor) break;
+
+          const hasPackage = !!ancestor.currentPackage;
+          const isActive = ancestor.affiliateStatus?.isActive ?? false;
+
+          if (hasPackage && isActive) {
+            // Look up the ancestor's PACKAGE from DB
+            const ancestorPkg = packageByName[ancestor.currentPackage!.toLowerCase()];
+
+            if (ancestorPkg) {
+              // Parse commission levels from DB JSON
+              const levels = (ancestorPkg.commissionLevels as Array<{ level: number; rate: number }>) ?? [];
+              const levelEntry = levels.find(l => l.level === layer);
+
+              if (levelEntry && levelEntry.rate > 0) {
+                const commissionAmount = parseFloat((purchasePrice * levelEntry.rate / 100).toFixed(2));
+
+                if (commissionAmount > 0) {
+                  // Calculate points for referrer (1% of purchase price)
+                  const referrerPoints = parseFloat((purchasePrice * 0.01).toFixed(2));
+
+                  // Create commission and award points to referrer in a transaction
+                  await prisma.$transaction([
+                    prisma.commission.create({
+                      data: {
+                        beneficiaryUserId: ancestor.id,
+                        referredUserId: session.userId,
+                        sourceRevenueEventId: revenueEvent.id,
+                        layer,
+                        ratePercent: levelEntry.rate,
+                        amountUsd: commissionAmount,
+                        status: "approved",
+                        notes: `L${layer} commission: ${ancestor.currentPackage} referrer earns ${levelEntry.rate}% on $${purchasePrice} ${session.tier} purchase`,
+                      },
+                    }),
+                    // Award 1% points to referrer
+                    prisma.user.update({
+                      where: { id: ancestor.id },
+                      data: {
+                        totalPoints: {
+                          increment: referrerPoints,
+                        },
+                      },
+                    }),
+                  ]);
+
+                  console.log(
+                    `[Commission] PAID L${layer}: ancestor=${ancestor.id} (${ancestor.currentPackage}) ` +
+                    `rate=${levelEntry.rate}% amount=$${commissionAmount} points=+${referrerPoints} (from $${purchasePrice} ${session.tier})`
+                  );
+                }
+              } else {
+                console.log(
+                  `[Commission] SKIP L${layer}: ancestor=${ancestor.id} (${ancestor.currentPackage}) ` +
+                  `— package has no rate for level ${layer} (max depth: ${levels.length})`
+                );
+              }
+            } else {
+              console.log(
+                `[Commission] SKIP L${layer}: ancestor=${ancestor.id} ` +
+                `— package "${ancestor.currentPackage}" not found in DB`
+              );
+            }
+          } else {
             console.log(
               `[Commission] Upgrade result: ${result.fromTier} → ${result.toTier}, ` +
               `base=$${result.commissionBase}, paid=$${result.totalCommissionPaid}`,

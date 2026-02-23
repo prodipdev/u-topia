@@ -45,6 +45,7 @@ interface UseCommissionsResult {
   affiliateStatus: AffiliateStatus | null;
   activeReferrals: number;
   recentCommissions: CommissionEntry[];
+  totalPoints: number;
   isLoading: boolean;
   error: string | null;
   refetch: () => Promise<void>;
@@ -96,8 +97,11 @@ export function useCommissions(): UseCommissionsResult {
     refetch: refetchCommissions,
   } = useGetCommissionsQuery(undefined, { skip: !user });
 
-  const { data: referralsData, refetch: refetchReferrals } =
-    useGetReferralsQuery(undefined, { skip: !user });
+  const {
+    data: referralsData,
+    isLoading: referralsLoading,
+    refetch: refetchReferrals
+  } = useGetReferralsQuery(undefined, { skip: !user });
 
   const { data: profileData, refetch: refetchProfile } =
     useGetProfileQuery(undefined, { skip: !user });
@@ -126,6 +130,8 @@ export function useCommissions(): UseCommissionsResult {
     [commissionsData]
   );
 
+  const totalPoints = profileData?.totalPoints ?? 0;
+
   const refetch = async () => {
     await Promise.all([refetchCommissions(), refetchReferrals(), refetchProfile()]);
   };
@@ -135,7 +141,8 @@ export function useCommissions(): UseCommissionsResult {
     affiliateStatus,
     activeReferrals,
     recentCommissions,
-    isLoading: commissionsLoading && !commissionsData,
+    totalPoints,
+    isLoading: (commissionsLoading && !commissionsData) || (referralsLoading && !referralsData),
     error: commissionsError ? "Failed to fetch commission data" : null,
     refetch,
   };
